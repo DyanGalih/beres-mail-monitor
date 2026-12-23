@@ -23,6 +23,7 @@ type FetchOptions struct {
 	FolderName string
 	Since      *time.Time
 	Limit      int
+	Offset     int
 	ReadOnly   bool
 	Peek       bool
 }

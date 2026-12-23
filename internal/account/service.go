@@ -32,7 +32,7 @@ func NewService(st store.Store, reg *provider.Registry) *Service {
 	return &Service{
 		store:    st,
 		registry: reg,
-		now:      time.Now().UTC,
+		now:      func() time.Time { return time.Now().UTC() },
 	}
 }
 

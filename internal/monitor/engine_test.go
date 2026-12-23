@@ -137,3 +137,88 @@ func TestMonitorReadOnlyDeduplicationRetriesAndIsolation(t *testing.T) {
 	}
 	_ = errors.New("")
 }
+
+func TestMonitorPaginationOverlappingLabelsAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	reg := provider.NewRegistry()
+
+	allInbox := make([]provider.RawMessage, 105)
+	baseTime := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 105; i++ {
+		allInbox[i] = provider.RawMessage{
+			ProviderMessageID: fmt.Sprintf("msg-%03d", i),
+			Sender:            "sender@example.test",
+			Subject:           "Paginated",
+			FolderName:        "INBOX",
+			Unread:            true,
+			ReceivedAt:        baseTime.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	failOnce := true
+	prov := &mockMonitorProvider{
+		id: domain.ProviderGmail,
+		folders: []domain.Folder{
+			{ID: "f_all", OriginalName: "[Gmail]/All Mail", Placement: domain.PlacementOther, Status: domain.FolderStatusAvailable},
+			{ID: "f_inbox", OriginalName: "INBOX", Placement: domain.PlacementInbox, Status: domain.FolderStatusAvailable},
+		},
+		fetchFn: func(acc domain.Account, opts provider.FetchOptions) ([]provider.RawMessage, error) {
+			if failOnce {
+				return nil, fmt.Errorf("%w: transient 503", domain.ErrTransient)
+			}
+			if opts.FolderName == "[Gmail]/All Mail" {
+				if opts.Offset > 0 {
+					return nil, nil
+				}
+				return []provider.RawMessage{allInbox[0]}, nil
+			}
+			if opts.Offset >= len(allInbox) {
+				return nil, nil
+			}
+			end := opts.Offset + opts.Limit
+			if end > len(allInbox) {
+				end = len(allInbox)
+			}
+			return allInbox[opts.Offset:end], nil
+		},
+	}
+	_ = reg.Register(prov)
+
+	_ = st.SaveAccount(ctx, domain.Account{
+		ID:       "acc_1",
+		Provider: domain.ProviderGmail,
+		Email:    "seed@example.test",
+		Status:   domain.AccountStatusActive,
+	})
+
+	eng := monitor.NewEngine(st, reg)
+	eng.SetRetryPolicy(0, time.Millisecond)
+
+	// First poll fails transiently -> account marked error.
+	res1 := eng.PollAccount(ctx, "acc_1")
+	if res1.Err == nil {
+		t.Fatalf("expected transient error on first poll")
+	}
+	accAfterFail, _ := st.GetAccount(ctx, "acc_1")
+	if accAfterFail.Status != domain.AccountStatusError || accAfterFail.LastError == "" {
+		t.Fatalf("expected AccountStatusError and LastError, got %+v", accAfterFail)
+	}
+
+	// Second poll succeeds -> recovers Account.Status, paginates all 105 messages,
+	// and reconciles [Gmail]/All Mail + INBOX so msg-000 keeps inbox placement.
+	failOnce = false
+	res2 := eng.PollAccount(ctx, "acc_1")
+	if res2.Err != nil || res2.NewMessages != 105 {
+		t.Fatalf("expected 105 new messages, got %+v", res2)
+	}
+	accRecovered, _ := st.GetAccount(ctx, "acc_1")
+	if accRecovered.Status != domain.AccountStatusActive || accRecovered.LastError != "" {
+		t.Fatalf("expected recovered active account with cleared LastError, got %+v", accRecovered)
+	}
+
+	obs0, ok, _ := st.GetObservationByProviderMsgID(ctx, "acc_1", "msg-000")
+	if !ok || obs0.Placement != domain.PlacementInbox || len(obs0.PlacementHistory) != 1 {
+		t.Fatalf("expected msg-000 to stay in inbox with 1 history event, got %+v", obs0)
+	}
+}
